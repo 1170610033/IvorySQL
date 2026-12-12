@@ -3670,6 +3670,7 @@ DCH_from_char(FormatNode *node, const char *in, TmFromChar *out,
 
 					n->sep = true;
 				}
+				out->ff_rounded = false;
 				len = from_char_parse_int_len(&out->us, &s,
 											  n->key->id == DCH_US ? 6 :
 											  out->ff, n, escontext);
@@ -3706,8 +3707,9 @@ DCH_from_char(FormatNode *node, const char *in, TmFromChar *out,
 					 * Round non-negative sub-microsecond FF7-FF9 digits
 					 * half-up to microseconds; leave negative values untouched
 					 * so downstream validation rejects them. If rounding
-					 * carries to USECS_PER_SEC (1000000), carry_fsec_overflow()
-					 * propagates the extra second into tm after validation.
+					 * carries to USECS_PER_SEC (1000000), leave tm unchanged so
+					 * timezone resolution uses the original local time and
+					 * tm2timestamp() adds the carried second to the instant.
 					 */
 					int	fsec = out->us;
 
@@ -5043,51 +5045,6 @@ datetime_format_has_tz(const char *fmt_str)
 }
 
 /*
- * Propagate a 1-second carry from FF7-FF9 microsecond rounding
- * (*fsec == USECS_PER_SEC) into tm.  Called after date/time validation so
- * invalid dates are not silently rolled forward.
- */
-static void
-carry_fsec_overflow(struct pg_tm *tm, fsec_t *fsec)
-{
-	if (*fsec < USECS_PER_SEC)
-		return;
-
-	*fsec -= USECS_PER_SEC;
-	tm->tm_sec++;
-	if (tm->tm_sec >= SECS_PER_MINUTE)
-	{
-		tm->tm_sec = 0;
-		tm->tm_min++;
-		if (tm->tm_min >= MINS_PER_HOUR)
-		{
-			tm->tm_min = 0;
-			tm->tm_hour++;
-			if (tm->tm_hour >= HOURS_PER_DAY)
-			{
-				tm->tm_hour = 0;
-				if (tm->tm_mon >= 1 && tm->tm_mon <= MONTHS_PER_YEAR)
-				{
-					int			mdays = day_tab[isleap(tm->tm_year)][tm->tm_mon - 1];
-
-					tm->tm_mday++;
-					if (tm->tm_mday > mdays)
-					{
-						tm->tm_mday = 1;
-						tm->tm_mon++;
-						if (tm->tm_mon > MONTHS_PER_YEAR)
-						{
-							tm->tm_mon = 1;
-							tm->tm_year++;
-						}
-					}
-				}
-			}
-		}
-	}
-}
-
-/*
  * do_to_timestamp: shared code for to_timestamp and to_date
  *
  * Parse the 'date_txt' according to 'fmt', return results as a struct pg_tm,
@@ -5482,8 +5439,13 @@ do_to_timestamp(const text *date_txt, const text *fmt, Oid collid, bool std,
 		goto fail;
 	}
 
-	if (*fsec == USECS_PER_SEC)
-		carry_fsec_overflow(tm, fsec);
+	if (*fsec == USECS_PER_SEC &&
+		ValidateDate(fmask | DTK_DATE_M, true, false, false, tm) != 0)
+	{
+		DateTimeParseError(DTERR_FIELD_OVERFLOW, NULL,
+						   date_str, "timestamp", escontext);
+		goto fail;
+	}
 
 	/*
 	 * If timezone info was present, reduce it to a GMT offset.  (We cannot do
@@ -5954,9 +5916,6 @@ ora_do_to_timestamp(text *date_txt, text *fmt, Oid collid, bool std,
 		goto fail;
 	}
 
-	if (*fsec == USECS_PER_SEC)
-		carry_fsec_overflow(tm, fsec);
-
 	/* Save parsed time-zone into tm->tm_zone if it was specified */
 	if (tmfc.tzsign)
 	{
@@ -5978,6 +5937,14 @@ ora_do_to_timestamp(text *date_txt, text *fmt, Oid collid, bool std,
 
 	if (is_conv_func)
 		final_datetime_check_for_conv_func(tm);
+		if (ORA_PARSER == compatible_db && *fsec == USECS_PER_SEC &&
+			tm->tm_year == 9999 && tm->tm_mon == 12 && tm->tm_mday == 31 &&
+			tm->tm_hour == 23 && tm->tm_min == 59 && tm->tm_sec == 59)
+		{
+			ereport(ERROR,
+					(errcode(ERRCODE_DATETIME_FIELD_OVERFLOW),
+					 errmsg("The year value must be between -4713 and +9999, and can not be 0")));
+		}
 
 	DEBUG_TM(tm);
 
